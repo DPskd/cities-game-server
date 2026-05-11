@@ -90,35 +90,35 @@ function startGame(ws1, ws2, name1, name2) {
         ],
         usedCities: [],
         currentLetter: '',
-        currentTurn: 0
+        currentTurn: -1, // -1 = никто ещё не ходил, ждём первого
+        started: false
     };
 
     activeGames.set(gameId, game);
     ws1.gameId = gameId;
     ws2.gameId = gameId;
 
-    // Рандом кто первый
-    const firstPlayer = Math.random() < 0.5 ? 0 : 1;
-    game.currentTurn = firstPlayer;
-
+    // Сообщаем обоим что игра началась, но первый ход не назначен
     try {
         ws1.send(JSON.stringify({
             type: 'gameStart',
             gameId: gameId,
             opponent: { name: name2 },
-            youFirst: firstPlayer === 0
+            youFirst: false, // Ждём кто первый напишет
+            waitingForFirst: true
         }));
         ws2.send(JSON.stringify({
             type: 'gameStart',
             gameId: gameId,
             opponent: { name: name1 },
-            youFirst: firstPlayer === 1
+            youFirst: false, // Ждём кто первый напишет
+            waitingForFirst: true
         }));
     } catch (e) {
         console.error('Send error:', e);
     }
 
-    console.log(`Game #${gameId}: ${name1} vs ${name2}, first: ${firstPlayer === 0 ? name1 : name2}`);
+    console.log(`Game #${gameId}: ${name1} vs ${name2}, waiting for first move`);
 }
 
 function handleMove(ws, msg) {
@@ -126,6 +126,45 @@ function handleMove(ws, msg) {
     if (!game) return;
 
     const playerIndex = game.players.findIndex(p => p.ws === ws);
+    
+    // Если игра ещё не началась (первый ход)
+    if (!game.started) {
+        const city = msg.city;
+        const cityLower = city.toLowerCase();
+
+        game.usedCities.push(cityLower);
+        game.players[playerIndex].score++;
+
+        const nextLetter = getLastLetter(city);
+        game.currentLetter = nextLetter;
+        game.currentTurn = 1 - playerIndex; // Ход переходит к сопернику
+        game.started = true;
+
+        // Сообщаем первому игроку что его ход принят
+        ws.send(JSON.stringify({
+            type: 'moveOk',
+            nextLetter: nextLetter,
+            yourScore: game.players[playerIndex].score,
+            youStarted: true
+        }));
+
+        // Сообщаем второму игроку о ходе соперника
+        const opponent = game.players[1 - playerIndex];
+        if (opponent && opponent.ws.readyState === WebSocket.OPEN) {
+            opponent.ws.send(JSON.stringify({
+                type: 'opponentMove',
+                city: city,
+                nextLetter: nextLetter,
+                opponentScore: game.players[playerIndex].score,
+                opponentStarted: true
+            }));
+        }
+
+        console.log(`Game #${game.id}: ${game.players[playerIndex].name} started with "${city}", next: ${nextLetter}`);
+        return;
+    }
+
+    // Обычный ход
     if (playerIndex !== game.currentTurn) {
         ws.send(JSON.stringify({ type: 'error', message: 'Not your turn' }));
         return;
