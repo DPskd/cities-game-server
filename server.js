@@ -8,7 +8,11 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocket.Server({ server });
 
+// Комнаты по коду
+const rooms = new Map();
+// Быстрый поиск
 let waitingPlayers = [];
+// Активные игры
 const activeGames = new Map();
 let gameIdCounter = 0;
 
@@ -22,6 +26,12 @@ wss.on('connection', (ws) => {
             switch (msg.type) {
                 case 'search':
                     handleSearch(ws, msg);
+                    break;
+                case 'createRoom':
+                    handleCreateRoom(ws, msg);
+                    break;
+                case 'joinRoom':
+                    handleJoinRoom(ws, msg);
                     break;
                 case 'move':
                     handleMove(ws, msg);
@@ -53,36 +63,7 @@ function handleSearch(ws, msg) {
 
     if (waitingPlayers.length > 0) {
         const opponent = waitingPlayers.shift();
-        const gameId = ++gameIdCounter;
-
-        const game = {
-            id: gameId,
-            players: [
-                { ws: opponent.ws, name: opponent.playerName, score: 0 },
-                { ws: ws, name: ws.playerName, score: 0 }
-            ],
-            usedCities: [],
-            currentLetter: '',
-            currentTurn: 0
-        };
-
-        activeGames.set(gameId, game);
-
-        opponent.ws.send(JSON.stringify({
-            type: 'gameStart',
-            gameId: gameId,
-            opponent: { name: ws.playerName },
-            youFirst: true
-        }));
-
-        ws.send(JSON.stringify({
-            type: 'gameStart',
-            gameId: gameId,
-            opponent: { name: opponent.playerName },
-            youFirst: false
-        }));
-
-        console.log(`Игра #${gameId}: ${opponent.playerName} vs ${ws.playerName}`);
+        startGame(opponent.ws, ws, opponent.playerName, ws.playerName);
     } else {
         waitingPlayers.push({ ws, playerName: ws.playerName });
         ws.send(JSON.stringify({ type: 'searching' }));
@@ -90,12 +71,90 @@ function handleSearch(ws, msg) {
     }
 }
 
+function handleCreateRoom(ws, msg) {
+    const roomCode = msg.roomCode;
+    const playerName = msg.playerName || 'Игрок 1';
+
+    if (!rooms.has(roomCode)) {
+        rooms.set(roomCode, {
+            players: [],
+            createdAt: Date.now()
+        });
+    }
+
+    const room = rooms.get(roomCode);
+    
+    // Удаляем игрока если он уже в комнате
+    room.players = room.players.filter(p => p.ws !== ws);
+    
+    ws.playerName = playerName;
+    ws.roomCode = roomCode;
+    room.players.push({ ws, playerName });
+
+    ws.send(JSON.stringify({ type: 'waiting' }));
+    console.log(`Комната ${roomCode}: ${playerName} создал/присоединился. Игроков: ${room.players.length}`);
+
+    // Если два игрока — запускаем игру
+    if (room.players.length >= 2) {
+        const player1 = room.players[0];
+        const player2 = room.players[1];
+        rooms.delete(roomCode);
+        startGame(player1.ws, player2.ws, player1.playerName, player2.playerName);
+    }
+}
+
+function handleJoinRoom(ws, msg) {
+    handleCreateRoom(ws, msg);
+}
+
+function startGame(ws1, ws2, name1, name2) {
+    const gameId = ++gameIdCounter;
+
+    const game = {
+        id: gameId,
+        players: [
+            { ws: ws1, name: name1, score: 0 },
+            { ws: ws2, name: name2, score: 0 }
+        ],
+        usedCities: [],
+        currentLetter: '',
+        currentTurn: 0
+    };
+
+    activeGames.set(gameId, game);
+
+    ws1.gameId = gameId;
+    ws2.gameId = gameId;
+
+    const msg1 = JSON.stringify({
+        type: 'gameStart',
+        gameId: gameId,
+        opponent: { name: name2 },
+        youFirst: true
+    });
+
+    const msg2 = JSON.stringify({
+        type: 'gameStart',
+        gameId: gameId,
+        opponent: { name: name1 },
+        youFirst: false
+    });
+
+    try { ws1.send(msg1); } catch (e) { console.error('Send error:', e); }
+    try { ws2.send(msg2); } catch (e) { console.error('Send error:', e); }
+
+    console.log(`Игра #${gameId}: ${name1} vs ${name2}`);
+}
+
 function handleMove(ws, msg) {
     const game = findGame(ws);
     if (!game) return;
 
     const playerIndex = game.players.findIndex(p => p.ws === ws);
-    if (playerIndex !== game.currentTurn) return;
+    if (playerIndex !== game.currentTurn) {
+        ws.send(JSON.stringify({ type: 'error', message: 'Не ваш ход' }));
+        return;
+    }
 
     const city = msg.city;
     const cityLower = city.toLowerCase();
@@ -117,6 +176,7 @@ function handleMove(ws, msg) {
     game.currentLetter = nextLetter;
     game.currentTurn = 1 - playerIndex;
 
+    // Отправляем ход сопернику
     const opponent = game.players[1 - playerIndex];
     if (opponent && opponent.ws.readyState === WebSocket.OPEN) {
         opponent.ws.send(JSON.stringify({
@@ -127,6 +187,7 @@ function handleMove(ws, msg) {
         }));
     }
 
+    // Подтверждаем ход отправившему
     ws.send(JSON.stringify({
         type: 'moveOk',
         nextLetter: nextLetter,
@@ -144,11 +205,20 @@ function handleSurrender(ws) {
     }
 
     activeGames.delete(game.id);
-    console.log(`Игра #${game.id} завершена (сдача)`);
+    console.log(`Игра #${game.id}: сдача`);
 }
 
 function handleDisconnect(ws) {
     waitingPlayers = waitingPlayers.filter(p => p.ws !== ws);
+
+    // Удаляем из комнаты
+    if (ws.roomCode && rooms.has(ws.roomCode)) {
+        const room = rooms.get(ws.roomCode);
+        room.players = room.players.filter(p => p.ws !== ws);
+        if (room.players.length === 0) {
+            rooms.delete(ws.roomCode);
+        }
+    }
 
     const game = findGame(ws);
     if (game) {
@@ -164,6 +234,9 @@ function handleDisconnect(ws) {
 }
 
 function findGame(ws) {
+    if (ws.gameId && activeGames.has(ws.gameId)) {
+        return activeGames.get(ws.gameId);
+    }
     for (const [id, game] of activeGames) {
         if (game.players.some(p => p.ws === ws)) return game;
     }
@@ -188,6 +261,16 @@ function getLastLetter(city) {
     }
     return last;
 }
+
+// Очистка старых комнат каждые 5 минут
+setInterval(() => {
+    const now = Date.now();
+    for (const [code, room] of rooms) {
+        if (now - room.createdAt > 300000) { // 5 минут
+            rooms.delete(code);
+        }
+    }
+}, 300000);
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
